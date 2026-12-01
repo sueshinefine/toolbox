@@ -13,8 +13,11 @@ const zipping = ref(false)
 const zipProgress = ref('')
 const dragOver = ref(false)
 const errorMsg = ref('')
+// 跳过/忽略类提示与真正的错误分开展示，避免信息性文案用红色报错样式
+const noticeMsg = ref('')
 const previewItem = ref(null)
 const previewMode = ref('after')
+const fileInput = ref(null)
 
 let uid = 0
 let dragDepth = 0
@@ -23,7 +26,8 @@ let disposed = false
 
 // 入口规模上限，避免超大批量图片在内存中同时驻留
 const MAX_FILES = 50
-const MAX_FILE_BYTES = 50 * 1024 * 1024
+const MAX_FILE_MB = 50
+const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
 // 浏览器画布安全面积，超过后强制等比降采样（iOS Safari 上限约 16.7M 像素）
 const MAX_CANVAS_PIXELS = 16000000
 
@@ -61,7 +65,9 @@ const overallProgress = computed(() =>
     ? items.value.reduce((sum, item) => sum + item.progress, 0) / items.value.length
     : 0
 )
-const qualityDisabled = computed(() => processing.value || format.value === 'png')
+// 压缩或打包进行中统一锁住会改变结果的交互，避免中途改参数或删图跑到旧数据上
+const busy = computed(() => processing.value || zipping.value)
+const qualityDisabled = computed(() => busy.value || format.value === 'png')
 
 onMounted(() => {
   window.addEventListener('paste', onPaste)
@@ -76,7 +82,9 @@ onBeforeUnmount(() => {
 
 // 修改参数后已有结果失效，回到待压缩状态，避免下载到与参数不符的旧结果
 watch([quality, format, maxSide], () => {
-  if (processing.value) return
+  if (busy.value) return
+  // 参数变更会让全部结果失效，正在预览的图也在其列，必须一并关闭
+  previewItem.value = null
   for (const item of items.value) {
     if (item.status !== 'done') continue
     if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
@@ -123,14 +131,25 @@ function onDrop(event) {
   if (event.dataTransfer?.files?.length) addFiles(event.dataTransfer.files)
 }
 
+// 同一张图可能被重命名后重复拖入，去重键包含 lastModified 以区分同名同大小但内容不同的文件
+function fileKey(file) {
+  return `${file.name}:${file.size}:${file.lastModified || 0}`
+}
+
+function pickFiles() {
+  if (busy.value) return
+  fileInput.value?.click()
+}
+
 function addFiles(fileList) {
-  if (processing.value) return
+  if (busy.value) return
   const candidates = [...fileList].filter(
     (file) =>
       file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)
   )
   if (!candidates.length) {
     errorMsg.value = '未发现可压缩的图片文件'
+    noticeMsg.value = ''
     return
   }
   const messages = []
@@ -138,14 +157,14 @@ function addFiles(fileList) {
   const incoming = candidates.filter((file) => file.size <= MAX_FILE_BYTES)
   if (tooLarge.length) {
     const names = tooLarge.slice(0, 3).map((file) => file.name).join('、')
-    messages.push(`${names}${tooLarge.length > 3 ? ' 等' : ''} 超过 50MB，已跳过`)
+    messages.push(`${names}${tooLarge.length > 3 ? ' 等' : ''} 超过 ${MAX_FILE_MB}MB，已跳过`)
   }
-  // 先按 name+size 查重、再按剩余配额截断，避免重复文件先被配额砍掉导致少收图片
-  const seen = new Set(items.value.map((item) => `${item.name}:${item.size}`))
+  // 先查重、再按剩余配额截断，避免重复文件先被配额砍掉导致少收图片
+  const seen = new Set(items.value.map(fileKey))
   let skipped = 0
   const unique = []
   for (const file of incoming) {
-    const key = `${file.name}:${file.size}`
+    const key = fileKey(file)
     if (seen.has(key)) {
       skipped++
       continue
@@ -156,11 +175,13 @@ function addFiles(fileList) {
   const room = Math.max(0, MAX_FILES - items.value.length)
   const accepted = unique.slice(0, room)
   if (unique.length > room) {
-    messages.push(`单次最多处理 ${MAX_FILES} 张，已忽略 ${unique.length - room} 张`)
+    messages.push(`一次最多处理 ${MAX_FILES} 张，已跳过 ${unique.length - room} 张`)
   }
-  if (skipped) messages.push(`已忽略 ${skipped} 个重复文件`)
+  if (skipped) messages.push(`已跳过 ${skipped} 个重复文件`)
   if (!accepted.length) {
-    errorMsg.value = messages.join('；') || '没有可添加的图片'
+    // 全部被跳过属于提示而非错误
+    noticeMsg.value = messages.join('；') || '没有可添加的图片'
+    errorMsg.value = ''
     return
   }
   for (const file of accepted) {
@@ -169,6 +190,7 @@ function addFiles(fileList) {
       file,
       name: file.name || `粘贴的图片-${uid}.png`,
       size: file.size,
+      lastModified: file.lastModified || 0,
       url: URL.createObjectURL(file),
       width: 0,
       height: 0,
@@ -188,7 +210,8 @@ function addFiles(fileList) {
     // 取响应式代理再探测尺寸，直接改原始对象不会触发视图更新
     probeSize(items.value[items.value.length - 1])
   }
-  errorMsg.value = messages.join('；')
+  noticeMsg.value = messages.join('；')
+  errorMsg.value = ''
 }
 
 function probeSize(item) {
@@ -207,7 +230,7 @@ function releaseItem(item) {
 }
 
 function removeItem(item) {
-  if (processing.value) return
+  if (busy.value) return
   const index = items.value.indexOf(item)
   if (index < 0) return
   releaseItem(item)
@@ -216,11 +239,12 @@ function removeItem(item) {
 }
 
 function clearAll() {
-  if (processing.value) return
+  if (busy.value) return
   for (const item of items.value) releaseItem(item)
   items.value = []
   previewItem.value = null
   errorMsg.value = ''
+  noticeMsg.value = ''
 }
 
 function loadImage(src) {
@@ -449,9 +473,12 @@ async function compressItem(item) {
 }
 
 async function compressAll() {
-  if (processing.value || !pendingCount.value) return
+  if (busy.value || !pendingCount.value) return
   processing.value = true
+  // 重新压缩会让旧结果失效，先把预览关掉避免看到过期图
+  previewItem.value = null
   errorMsg.value = ''
+  noticeMsg.value = ''
   try {
     for (const item of items.value) {
       if (disposed) break
@@ -505,9 +532,10 @@ function uniqueName(name, used) {
 }
 
 async function downloadZip() {
-  if (!allDone.value || zipping.value) return
+  if (!allDone.value || busy.value) return
   zipping.value = true
   errorMsg.value = ''
+  noticeMsg.value = ''
   try {
     const used = new Set()
     const entries = items.value.map((item) => ({
@@ -554,8 +582,11 @@ function openPreview(item) {
         :class="{ compact: hasItems, over: dragOver }"
         tabindex="0"
         role="button"
-        @click="$refs.fileInput.click()"
-        @keydown.enter="$refs.fileInput.click()"
+        aria-label="选择本地图片，也可以把图片拖拽到此处"
+        :aria-disabled="busy"
+        @click="pickFiles"
+        @keydown.enter.prevent="pickFiles"
+        @keydown.space.prevent="pickFiles"
         @dragenter.prevent="onDragEnter"
         @dragover.prevent
         @dragleave.prevent="onDragLeave"
@@ -572,11 +603,13 @@ function openPreview(item) {
           accept="image/*"
           multiple
           hidden
+          @click.stop
           @change="addFiles($event.target.files); $event.target.value = ''"
         />
       </div>
 
-      <p v-if="errorMsg" class="error">{{ errorMsg }}</p>
+      <p v-if="errorMsg" class="error" role="alert">{{ errorMsg }}</p>
+      <p v-else-if="noticeMsg" class="notice" role="status">{{ noticeMsg }}</p>
 
       <template v-if="hasItems">
         <div class="row options">
@@ -597,7 +630,7 @@ function openPreview(item) {
           </label>
           <label class="option">
             <span class="field-label">输出格式</span>
-            <select v-model="format" class="field" :disabled="processing">
+            <select v-model="format" class="field" :disabled="busy">
               <option value="auto">智能（推荐）</option>
               <option value="jpeg">JPEG</option>
               <option value="webp">WebP</option>
@@ -606,7 +639,7 @@ function openPreview(item) {
           </label>
           <label class="option">
             <span class="field-label">最长边限制</span>
-            <select v-model.number="maxSide" class="field" :disabled="processing">
+            <select v-model.number="maxSide" class="field" :disabled="busy">
               <option :value="0">保持原始尺寸</option>
               <option :value="2560">2560 px</option>
               <option :value="1920">1920 px</option>
@@ -620,7 +653,7 @@ function openPreview(item) {
           <button
             class="btn primary compress-btn"
             type="button"
-            :disabled="processing || !pendingCount"
+            :disabled="busy || !pendingCount"
             @click="compressAll"
           >
             {{ processing ? '压缩中…' : pendingCount ? (doneCount ? `压缩剩余 ${pendingCount} 张` : `压缩 ${items.length} 张图片`) : '已全部压缩' }}
@@ -628,12 +661,12 @@ function openPreview(item) {
           <button
             class="btn zip-btn"
             type="button"
-            :disabled="!allDone || zipping"
+            :disabled="!allDone || busy"
             @click="downloadZip"
           >
             {{ zipping ? (zipProgress ? `打包中 ${zipProgress}` : '打包中…') : '⬇ 下载 ZIP' }}
           </button>
-          <button class="btn" type="button" :disabled="processing" @click="clearAll">清空</button>
+          <button class="btn" type="button" :disabled="busy" @click="clearAll">清空</button>
           <span class="spacer"></span>
           <span class="muted small">共 {{ items.length }} 张 · {{ formatBytes(totalOriginal) }}</span>
         </div>
@@ -643,7 +676,16 @@ function openPreview(item) {
             <span class="small">总进度 {{ doneCount }} / {{ items.length }}</span>
             <span class="small mono">{{ Math.round(overallProgress) }}%</span>
           </div>
-          <div class="track"><div class="fill" :style="{ width: overallProgress + '%' }"></div></div>
+          <div
+            class="track"
+            role="progressbar"
+            aria-label="整体压缩进度"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            :aria-valuenow="Math.round(overallProgress)"
+          >
+            <div class="fill" :style="{ width: overallProgress + '%' }"></div>
+          </div>
         </div>
 
         <div v-if="doneCount" class="stats">
@@ -674,7 +716,15 @@ function openPreview(item) {
               </div>
 
               <div v-if="item.status === 'working'" class="progress-line">
-                <div class="track">
+                <div
+                  class="track"
+                  role="progressbar"
+                  :aria-label="item.name + ' 压缩进度'"
+                  aria-valuemin="0"
+                  aria-valuemax="100"
+                  :aria-valuenow="Math.round(item.progress)"
+                  :aria-valuetext="item.stage"
+                >
                   <div class="fill" :style="{ width: item.progress + '%' }"></div>
                 </div>
                 <span class="muted small stage">{{ item.stage }}</span>
@@ -715,7 +765,7 @@ function openPreview(item) {
               <button
                 class="btn small remove"
                 type="button"
-                :disabled="processing"
+                :disabled="busy"
                 title="移除该图片"
                 @click="removeItem(item)"
               >
@@ -727,7 +777,14 @@ function openPreview(item) {
       </template>
 
       <Teleport to="body">
-        <div v-if="previewItem" class="preview-mask" @click.self="previewItem = null">
+        <div
+          v-if="previewItem"
+          class="preview-mask"
+          role="dialog"
+          aria-modal="true"
+          aria-label="压缩结果预览"
+          @click.self="previewItem = null"
+        >
           <div class="preview-panel card">
             <div class="row preview-head">
               <span class="file-name" :title="previewItem.name">{{ previewItem.name }}</span>
@@ -737,6 +794,7 @@ function openPreview(item) {
                   class="btn small"
                   :class="{ active: previewMode === 'before' }"
                   type="button"
+                  :aria-pressed="previewMode === 'before'"
                   @click="previewMode = 'before'"
                 >
                   原图
@@ -745,6 +803,7 @@ function openPreview(item) {
                   class="btn small"
                   :class="{ active: previewMode === 'after' }"
                   type="button"
+                  :aria-pressed="previewMode === 'after'"
                   @click="previewMode = 'after'"
                 >
                   压缩后
@@ -822,6 +881,12 @@ function openPreview(item) {
 
 .drop-zone p {
   margin: 0;
+}
+
+.notice {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
 }
 
 .drop-icon {
