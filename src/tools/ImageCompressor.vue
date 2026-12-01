@@ -10,6 +10,7 @@ const maxSide = ref(0)
 const items = ref([])
 const processing = ref(false)
 const zipping = ref(false)
+const zipProgress = ref('')
 const dragOver = ref(false)
 const errorMsg = ref('')
 const previewItem = ref(null)
@@ -17,6 +18,14 @@ const previewMode = ref('after')
 
 let uid = 0
 let dragDepth = 0
+// 组件卸载后中断进行中的压缩，避免继续占用解码/编码资源并持有 items 闭包
+let disposed = false
+
+// 入口规模上限，避免超大批量图片在内存中同时驻留
+const MAX_FILES = 50
+const MAX_FILE_BYTES = 50 * 1024 * 1024
+// 浏览器画布安全面积，超过后强制等比降采样（iOS Safari 上限约 16.7M 像素）
+const MAX_CANVAS_PIXELS = 16000000
 
 // WebP 编码支持检测（旧 Safari 不支持时自动回退 JPEG/PNG）
 const webpSupported = (() => {
@@ -59,6 +68,7 @@ onMounted(() => {
   window.addEventListener('keydown', onKeydown)
 })
 onBeforeUnmount(() => {
+  disposed = true
   window.removeEventListener('paste', onPaste)
   window.removeEventListener('keydown', onKeydown)
   for (const item of items.value) releaseItem(item)
@@ -115,15 +125,30 @@ function onDrop(event) {
 
 function addFiles(fileList) {
   if (processing.value) return
-  const incoming = [...fileList].filter(
+  const candidates = [...fileList].filter(
     (file) =>
       file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)
   )
-  if (!incoming.length) {
+  if (!candidates.length) {
     errorMsg.value = '未发现可压缩的图片文件'
     return
   }
-  errorMsg.value = ''
+  const messages = []
+  const tooLarge = candidates.filter((file) => file.size > MAX_FILE_BYTES)
+  const incoming = candidates.filter((file) => file.size <= MAX_FILE_BYTES)
+  if (tooLarge.length) {
+    const names = tooLarge.slice(0, 3).map((file) => file.name).join('、')
+    messages.push(`${names}${tooLarge.length > 3 ? ' 等' : ''} 超过 50MB，已跳过`)
+  }
+  const room = MAX_FILES - items.value.length
+  if (incoming.length > room) {
+    messages.push(`单次最多处理 ${MAX_FILES} 张，已忽略 ${incoming.length - Math.max(0, room)} 张`)
+    incoming.length = Math.max(0, room)
+  }
+  if (!incoming.length) {
+    errorMsg.value = messages.join('；') || '没有可添加的图片'
+    return
+  }
   let skipped = 0
   for (const file of incoming) {
     if (items.value.some((item) => item.name === file.name && item.size === file.size)) {
@@ -154,12 +179,14 @@ function addFiles(fileList) {
     // 取响应式代理再探测尺寸，直接改原始对象不会触发视图更新
     probeSize(items.value[items.value.length - 1])
   }
-  if (skipped) errorMsg.value = `已忽略 ${skipped} 个重复文件`
+  if (skipped) messages.push(`已忽略 ${skipped} 个重复文件`)
+  errorMsg.value = messages.join('；')
 }
 
 function probeSize(item) {
   const img = new Image()
   img.onload = () => {
+    if (disposed) return
     item.width = img.naturalWidth
     item.height = img.naturalHeight
   }
@@ -249,6 +276,22 @@ function renameExt(name, ext) {
   return name.replace(/\.[^.]+$/, '') + '.' + ext
 }
 
+function isAnimatedImage(item) {
+  return (
+    item.file.type === 'image/gif' ||
+    item.file.type === 'image/apng' ||
+    /\.(gif|apng)$/i.test(item.name)
+  )
+}
+
+function finishItem(item) {
+  if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
+  item.resultUrl = URL.createObjectURL(item.resultBlob)
+  item.resultSize = item.resultBlob.size
+  setStage(item, 100, '完成')
+  item.status = 'done'
+}
+
 async function compressItem(item) {
   item.status = 'working'
   item.error = ''
@@ -257,14 +300,35 @@ async function compressItem(item) {
   try {
     setStage(item, 6, '读取图片')
     await nextFrame()
+    if (disposed) return
     const img = await loadImage(item.url)
     setStage(item, 30, '解码完成')
     await nextFrame()
+    if (disposed) return
+
+    const notes = []
+    if (isAnimatedImage(item)) {
+      // 动图经 Canvas 重编码只会保留首帧，直接保留原文件避免静默丢帧
+      item.resultBlob = item.file
+      item.outName = item.name
+      item.outWidth = img.naturalWidth
+      item.outHeight = img.naturalHeight
+      item.note = '动图重编码会丢失动画，已保留原文件'
+      finishItem(item)
+      return
+    }
 
     const limit = Number(maxSide.value) || 0
-    const scale = limit
+    let scale = limit
       ? Math.min(1, limit / Math.max(img.naturalWidth, img.naturalHeight))
       : 1
+    // 超出画布安全面积时强制等比降采样，避免 toBlob/getContext 返回 null
+    const rawPixels = img.naturalWidth * img.naturalHeight * scale * scale
+    if (rawPixels > MAX_CANVAS_PIXELS) {
+      scale *= Math.sqrt(MAX_CANVAS_PIXELS / rawPixels)
+      notes.push('分辨率过高，已自动降采样')
+    }
+    const downscaled = scale < 1
     const width = Math.max(1, Math.round(img.naturalWidth * scale))
     const height = Math.max(1, Math.round(img.naturalHeight * scale))
 
@@ -275,6 +339,7 @@ async function compressItem(item) {
     canvas.width = width
     canvas.height = height
     const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('CANVAS_UNAVAILABLE')
     ctx.imageSmoothingEnabled = true
     ctx.imageSmoothingQuality = 'high'
     if (mime === 'image/jpeg') {
@@ -285,6 +350,7 @@ async function compressItem(item) {
     ctx.drawImage(img, 0, 0, width, height)
     setStage(item, 55, '编码中')
     await nextFrame()
+    if (disposed) return
 
     // 编码是同步阻塞的原子操作，用缓动条推进到 94% 表达「进行中」
     easeTimer = setInterval(() => {
@@ -298,30 +364,34 @@ async function compressItem(item) {
       easeTimer = null
     }
 
-    if (blob.size >= item.size) {
-      // 压完反而更大：保留原文件，保证 ZIP 不会比原图更胖
+    if (!downscaled && blob.size >= item.size) {
+      // 未缩放且压完反而更大：保留原文件，保证 ZIP 不会比原图更胖
       item.resultBlob = item.file
       item.outName = item.name
       item.outWidth = img.naturalWidth
       item.outHeight = img.naturalHeight
-      item.note = '原图已最优，保留原文件'
+      notes.push('原图已最优，保留原文件')
     } else {
       item.resultBlob = blob
       item.outName = renameExt(item.name, extOf(blob.type))
       item.outWidth = width
       item.outHeight = height
-      if (format.value === 'webp' && !webpSupported) item.note = '浏览器不支持 WebP，已输出 JPEG'
+      // 尺寸约束优先于体积：缩放后即使没变小也保留缩放结果，仅作提示
+      if (blob.size >= item.size) notes.push('已按最长边缩放，体积未降低')
+      if (format.value === 'webp' && !webpSupported) notes.push('浏览器不支持 WebP，已输出 JPEG')
     }
-    item.resultUrl = URL.createObjectURL(item.resultBlob)
-    item.resultSize = item.resultBlob.size
-    setStage(item, 100, '完成')
-    item.status = 'done'
+    item.note = notes.join('；')
+    finishItem(item)
   } catch (error) {
+    if (disposed) return
     console.error('压缩失败', error)
     item.status = 'error'
     item.progress = 0
     item.stage = ''
-    item.error = '压缩失败，请重试或更换图片'
+    item.error =
+      error.message === 'CANVAS_UNAVAILABLE'
+        ? '浏览器无法创建该尺寸画布，请缩小图片或设置最长边限制'
+        : '压缩失败，请重试或更换图片'
   } finally {
     if (easeTimer) clearInterval(easeTimer)
   }
@@ -334,11 +404,12 @@ async function compressAll() {
   errorMsg.value = ''
   try {
     for (const item of items.value) {
+      if (disposed) break
       if (item.status === 'done') continue
       await compressItem(item)
     }
   } finally {
-    processing.value = false
+    if (!disposed) processing.value = false
   }
 }
 
@@ -393,7 +464,11 @@ async function downloadZip() {
       name: uniqueName(item.outName, used),
       blob: item.resultBlob
     }))
-    const blob = await buildZip(entries)
+    const blob = await buildZip(entries, {
+      onProgress: (done, total) => {
+        zipProgress.value = `${done}/${total}`
+      }
+    })
     const now = new Date()
     const pad = (n) => String(n).padStart(2, '0')
     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`
@@ -403,6 +478,7 @@ async function downloadZip() {
     errorMsg.value = 'ZIP 打包失败，请重试'
   } finally {
     zipping.value = false
+    zipProgress.value = ''
   }
 }
 
@@ -498,7 +574,7 @@ function openPreview(item) {
             :disabled="!allDone || zipping"
             @click="downloadZip"
           >
-            {{ zipping ? '打包中…' : '⬇ 下载 ZIP' }}
+            {{ zipping ? (zipProgress ? `打包中 ${zipProgress}` : '打包中…') : '⬇ 下载 ZIP' }}
           </button>
           <button class="btn" type="button" :disabled="processing" @click="clearAll">清空</button>
           <span class="spacer"></span>

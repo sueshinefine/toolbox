@@ -34,17 +34,23 @@ function dosDateTime(date) {
 /**
  * 将 [{ name, blob }] 打包为 ZIP Blob。
  * 文件名使用 UTF-8 编码并置位通用标志 bit 11，中文文件名可被主流解压软件正确识别。
+ * 条目写入时直接复用原始 Blob（不再保留完整字节副本），避免内存峰值翻倍。
+ * @param {{ name: string, blob: Blob }[]} entries
+ * @param {{ onProgress?: (done: number, total: number) => void }} [options]
  */
-export async function buildZip(entries) {
+export async function buildZip(entries, { onProgress } = {}) {
+  if (entries.length > 0xffff) throw new Error('ZIP 条目过多，上限 65535 个')
   const encoder = new TextEncoder()
   const now = dosDateTime(new Date())
   const parts = []
   const central = []
   let offset = 0
 
-  for (const entry of entries) {
+  for (const [index, entry] of entries.entries()) {
     const nameBytes = encoder.encode(entry.name)
+    // CRC 必须整份读取，但这份字节只在当前条目内有效，不再放进 parts
     const data = new Uint8Array(await entry.blob.arrayBuffer())
+    if (data.length > 0xffffffff) throw new Error('单个文件超过 4GB，暂不支持打包')
     const crc = crc32(data)
 
     // 本地文件头（30 字节定长 + 文件名）
@@ -60,7 +66,7 @@ export async function buildZip(entries) {
     local.setUint32(22, data.length, true) // 原始大小
     local.setUint16(26, nameBytes.length, true)
     local.setUint16(28, 0, true) // 扩展字段长度
-    parts.push(new Uint8Array(local.buffer), nameBytes, data)
+    parts.push(new Uint8Array(local.buffer), nameBytes, entry.blob)
 
     // 中央目录条目（46 字节定长 + 文件名）
     const dir = new DataView(new ArrayBuffer(46))
@@ -80,6 +86,9 @@ export async function buildZip(entries) {
     central.push(new Uint8Array(dir.buffer), nameBytes)
 
     offset += 30 + nameBytes.length + data.length
+    if (onProgress) onProgress(index + 1, entries.length)
+    // 条目之间让出主线程，避免大批量打包时界面卡死
+    await new Promise((resolve) => setTimeout(resolve, 0))
   }
 
   const centralSize = central.reduce((sum, part) => sum + part.length, 0)
