@@ -115,6 +115,15 @@ export const tools = [
     tags: ['天气', '温度', '历史对比']
   },
   {
+    id: 'image-compressor',
+    name: '图片压缩',
+    file: 'ImageCompressor',
+    icon: '🗜️',
+    group: 'personal',
+    description: '批量压缩本地图片，逐张实时进度，一键打包下载 ZIP',
+    tags: ['图片', '压缩', 'ZIP', '批量']
+  },
+  {
     id: 'text-counter',
     name: '文本统计',
     file: 'TextCounter',

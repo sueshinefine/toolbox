@@ -1,0 +1,1017 @@
+<script setup>
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import ToolLayout from '../components/ToolLayout.vue'
+import { buildZip } from '../composables/useZip'
+
+const quality = ref(75)
+const format = ref('auto')
+const maxSide = ref(0)
+
+const items = ref([])
+const processing = ref(false)
+const zipping = ref(false)
+const dragOver = ref(false)
+const errorMsg = ref('')
+const previewItem = ref(null)
+const previewMode = ref('after')
+
+let uid = 0
+let dragDepth = 0
+
+// WebP 编码支持检测（旧 Safari 不支持时自动回退 JPEG/PNG）
+const webpSupported = (() => {
+  try {
+    return document
+      .createElement('canvas')
+      .toDataURL('image/webp')
+      .startsWith('data:image/webp')
+  } catch {
+    return false
+  }
+})()
+
+const hasItems = computed(() => items.value.length > 0)
+const pendingCount = computed(
+  () => items.value.filter((item) => item.status === 'ready' || item.status === 'error').length
+)
+const doneCount = computed(() => items.value.filter((item) => item.status === 'done').length)
+const allDone = computed(() => hasItems.value && doneCount.value === items.value.length)
+const totalOriginal = computed(() => items.value.reduce((sum, item) => sum + item.size, 0))
+// 汇总只统计已完成部分，避免压缩过程中把待压缩图片计入导致节省率虚高
+const doneOriginal = computed(() =>
+  items.value.reduce((sum, item) => sum + (item.status === 'done' ? item.size : 0), 0)
+)
+const totalResult = computed(() =>
+  items.value.reduce((sum, item) => sum + (item.status === 'done' ? item.resultSize : 0), 0)
+)
+const totalSaved = computed(() =>
+  doneOriginal.value ? Math.max(0, (1 - totalResult.value / doneOriginal.value) * 100) : 0
+)
+const overallProgress = computed(() =>
+  hasItems.value
+    ? items.value.reduce((sum, item) => sum + item.progress, 0) / items.value.length
+    : 0
+)
+const qualityDisabled = computed(() => processing.value || format.value === 'png')
+
+onMounted(() => {
+  window.addEventListener('paste', onPaste)
+  window.addEventListener('keydown', onKeydown)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('paste', onPaste)
+  window.removeEventListener('keydown', onKeydown)
+  for (const item of items.value) releaseItem(item)
+})
+
+// 修改参数后已有结果失效，回到待压缩状态，避免下载到与参数不符的旧结果
+watch([quality, format, maxSide], () => {
+  if (processing.value) return
+  for (const item of items.value) {
+    if (item.status !== 'done') continue
+    if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
+    item.status = 'ready'
+    item.progress = 0
+    item.stage = ''
+    item.resultBlob = null
+    item.resultUrl = ''
+    item.resultSize = 0
+    item.outName = ''
+    item.note = ''
+  }
+})
+
+function onKeydown(event) {
+  if (event.key === 'Escape' && previewItem.value) previewItem.value = null
+}
+
+function onPaste(event) {
+  const files = [...(event.clipboardData?.items || [])]
+    .filter((item) => item.type.startsWith('image/'))
+    .map((item) => item.getAsFile())
+    .filter(Boolean)
+  if (files.length) {
+    event.preventDefault()
+    addFiles(files)
+  }
+}
+
+function onDragEnter(event) {
+  if (![...(event.dataTransfer?.types || [])].includes('Files')) return
+  dragDepth++
+  dragOver.value = true
+}
+
+function onDragLeave() {
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (!dragDepth) dragOver.value = false
+}
+
+function onDrop(event) {
+  dragDepth = 0
+  dragOver.value = false
+  if (event.dataTransfer?.files?.length) addFiles(event.dataTransfer.files)
+}
+
+function addFiles(fileList) {
+  if (processing.value) return
+  const incoming = [...fileList].filter(
+    (file) =>
+      file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)
+  )
+  if (!incoming.length) {
+    errorMsg.value = '未发现可压缩的图片文件'
+    return
+  }
+  errorMsg.value = ''
+  let skipped = 0
+  for (const file of incoming) {
+    if (items.value.some((item) => item.name === file.name && item.size === file.size)) {
+      skipped++
+      continue
+    }
+    const item = {
+      id: ++uid,
+      file,
+      name: file.name || `粘贴的图片-${uid}.png`,
+      size: file.size,
+      url: URL.createObjectURL(file),
+      width: 0,
+      height: 0,
+      status: 'ready',
+      progress: 0,
+      stage: '',
+      resultBlob: null,
+      resultUrl: '',
+      resultSize: 0,
+      outWidth: 0,
+      outHeight: 0,
+      outName: '',
+      note: '',
+      error: ''
+    }
+    items.value.push(item)
+    // 取响应式代理再探测尺寸，直接改原始对象不会触发视图更新
+    probeSize(items.value[items.value.length - 1])
+  }
+  if (skipped) errorMsg.value = `已忽略 ${skipped} 个重复文件`
+}
+
+function probeSize(item) {
+  const img = new Image()
+  img.onload = () => {
+    item.width = img.naturalWidth
+    item.height = img.naturalHeight
+  }
+  img.src = item.url
+}
+
+function releaseItem(item) {
+  URL.revokeObjectURL(item.url)
+  if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
+}
+
+function removeItem(item) {
+  if (processing.value) return
+  const index = items.value.indexOf(item)
+  if (index < 0) return
+  releaseItem(item)
+  items.value.splice(index, 1)
+  if (previewItem.value === item) previewItem.value = null
+}
+
+function clearAll() {
+  if (processing.value) return
+  for (const item of items.value) releaseItem(item)
+  items.value = []
+  previewItem.value = null
+  errorMsg.value = ''
+}
+
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    img.onload = () => resolve(img)
+    img.onerror = () => reject(new Error('图片解码失败'))
+    img.src = src
+  })
+}
+
+function nextFrame() {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()))
+}
+
+function setStage(item, progress, stage) {
+  item.progress = progress
+  item.stage = stage
+}
+
+// 在缩略画布上采样判断是否含透明像素，决定「智能」模式的输出格式
+function detectAlpha(img) {
+  const side = 64
+  const scale = Math.min(1, side / Math.max(img.naturalWidth, img.naturalHeight))
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(img.naturalWidth * scale))
+  canvas.height = Math.max(1, Math.round(img.naturalHeight * scale))
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+  const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] < 250) return true
+  }
+  return false
+}
+
+function resolveMime(hasAlpha) {
+  if (format.value === 'png') return 'image/png'
+  if (format.value === 'jpeg') return 'image/jpeg'
+  if (format.value === 'webp') return webpSupported ? 'image/webp' : 'image/jpeg'
+  // 智能：含透明走 WebP/PNG 保留透明，否则 WebP/JPEG 追求体积
+  if (hasAlpha) return webpSupported ? 'image/webp' : 'image/png'
+  return webpSupported ? 'image/webp' : 'image/jpeg'
+}
+
+function encodeCanvas(canvas, mime) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => (blob ? resolve(blob) : reject(new Error('编码失败'))),
+      mime,
+      quality.value / 100
+    )
+  })
+}
+
+function extOf(mime) {
+  return { 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/png': 'png' }[mime] || 'img'
+}
+
+function renameExt(name, ext) {
+  return name.replace(/\.[^.]+$/, '') + '.' + ext
+}
+
+async function compressItem(item) {
+  item.status = 'working'
+  item.error = ''
+  item.note = ''
+  let easeTimer = null
+  try {
+    setStage(item, 6, '读取图片')
+    await nextFrame()
+    const img = await loadImage(item.url)
+    setStage(item, 30, '解码完成')
+    await nextFrame()
+
+    const limit = Number(maxSide.value) || 0
+    const scale = limit
+      ? Math.min(1, limit / Math.max(img.naturalWidth, img.naturalHeight))
+      : 1
+    const width = Math.max(1, Math.round(img.naturalWidth * scale))
+    const height = Math.max(1, Math.round(img.naturalHeight * scale))
+
+    const hasAlpha = format.value === 'auto' ? detectAlpha(img) : false
+    const mime = resolveMime(hasAlpha)
+
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext('2d')
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = 'high'
+    if (mime === 'image/jpeg') {
+      // JPEG 不支持透明，铺白底避免透明区域变黑
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, width, height)
+    }
+    ctx.drawImage(img, 0, 0, width, height)
+    setStage(item, 55, '编码中')
+    await nextFrame()
+
+    // 编码是同步阻塞的原子操作，用缓动条推进到 94% 表达「进行中」
+    easeTimer = setInterval(() => {
+      item.progress = Math.min(94, item.progress + (95 - item.progress) * 0.12)
+    }, 90)
+    let blob
+    try {
+      blob = await encodeCanvas(canvas, mime)
+    } finally {
+      clearInterval(easeTimer)
+      easeTimer = null
+    }
+
+    if (blob.size >= item.size) {
+      // 压完反而更大：保留原文件，保证 ZIP 不会比原图更胖
+      item.resultBlob = item.file
+      item.outName = item.name
+      item.outWidth = img.naturalWidth
+      item.outHeight = img.naturalHeight
+      item.note = '原图已最优，保留原文件'
+    } else {
+      item.resultBlob = blob
+      item.outName = renameExt(item.name, extOf(blob.type))
+      item.outWidth = width
+      item.outHeight = height
+      if (format.value === 'webp' && !webpSupported) item.note = '浏览器不支持 WebP，已输出 JPEG'
+    }
+    item.resultUrl = URL.createObjectURL(item.resultBlob)
+    item.resultSize = item.resultBlob.size
+    setStage(item, 100, '完成')
+    item.status = 'done'
+  } catch (error) {
+    console.error('压缩失败', error)
+    item.status = 'error'
+    item.progress = 0
+    item.stage = ''
+    item.error = '压缩失败，请重试或更换图片'
+  } finally {
+    if (easeTimer) clearInterval(easeTimer)
+  }
+  await nextFrame()
+}
+
+async function compressAll() {
+  if (processing.value || !pendingCount.value) return
+  processing.value = true
+  errorMsg.value = ''
+  try {
+    for (const item of items.value) {
+      if (item.status === 'done') continue
+      await compressItem(item)
+    }
+  } finally {
+    processing.value = false
+  }
+}
+
+function savedPercent(item) {
+  return item.size ? (1 - item.resultSize / item.size) * 100 : 0
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`
+}
+
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = name
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 4000)
+}
+
+function downloadItem(item) {
+  if (item.status !== 'done') return
+  saveBlob(item.resultBlob, item.outName)
+}
+
+function uniqueName(name, used) {
+  if (!used.has(name)) {
+    used.add(name)
+    return name
+  }
+  const dot = name.lastIndexOf('.')
+  const base = dot > 0 ? name.slice(0, dot) : name
+  const ext = dot > 0 ? name.slice(dot) : ''
+  let n = 2
+  while (used.has(`${base}(${n})${ext}`)) n++
+  const result = `${base}(${n})${ext}`
+  used.add(result)
+  return result
+}
+
+async function downloadZip() {
+  if (!allDone.value || zipping.value) return
+  zipping.value = true
+  errorMsg.value = ''
+  try {
+    const used = new Set()
+    const entries = items.value.map((item) => ({
+      name: uniqueName(item.outName, used),
+      blob: item.resultBlob
+    }))
+    const blob = await buildZip(entries)
+    const now = new Date()
+    const pad = (n) => String(n).padStart(2, '0')
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`
+    saveBlob(blob, `压缩图片-${stamp}.zip`)
+  } catch (error) {
+    console.error('打包失败', error)
+    errorMsg.value = 'ZIP 打包失败，请重试'
+  } finally {
+    zipping.value = false
+  }
+}
+
+function openPreview(item) {
+  if (item.status !== 'done') return
+  previewItem.value = item
+  previewMode.value = 'after'
+}
+</script>
+
+<template>
+  <ToolLayout>
+    <div class="stack">
+      <div
+        class="drop-zone"
+        :class="{ compact: hasItems, over: dragOver }"
+        tabindex="0"
+        role="button"
+        @click="$refs.fileInput.click()"
+        @keydown.enter="$refs.fileInput.click()"
+        @dragenter.prevent="onDragEnter"
+        @dragover.prevent
+        @dragleave.prevent="onDragLeave"
+        @drop.prevent="onDrop"
+      >
+        <span class="drop-icon">🗜️</span>
+        <div class="drop-text">
+          <p>{{ hasItems ? '继续添加图片（点击 / 拖拽 / 粘贴）' : '点击选择本地图片，或将图片拖拽到此处' }}</p>
+          <p v-if="!hasItems" class="muted small">支持多选 JPG / PNG / WebP / GIF，全程本地处理不上传</p>
+        </div>
+        <input
+          ref="fileInput"
+          type="file"
+          accept="image/*"
+          multiple
+          hidden
+          @change="addFiles($event.target.files); $event.target.value = ''"
+        />
+      </div>
+
+      <p v-if="errorMsg" class="error">{{ errorMsg }}</p>
+
+      <template v-if="hasItems">
+        <div class="row options">
+          <label class="option quality-option">
+            <span class="field-label">
+              压缩质量
+              <b class="quality-value">{{ qualityDisabled && format === 'png' ? '无损' : quality + '%' }}</b>
+            </span>
+            <input
+              v-model.number="quality"
+              class="slider"
+              type="range"
+              min="10"
+              max="100"
+              step="5"
+              :disabled="qualityDisabled"
+            />
+          </label>
+          <label class="option">
+            <span class="field-label">输出格式</span>
+            <select v-model="format" class="field" :disabled="processing">
+              <option value="auto">智能（推荐）</option>
+              <option value="jpeg">JPEG</option>
+              <option value="webp">WebP</option>
+              <option value="png">PNG（无损）</option>
+            </select>
+          </label>
+          <label class="option">
+            <span class="field-label">最长边限制</span>
+            <select v-model.number="maxSide" class="field" :disabled="processing">
+              <option :value="0">保持原始尺寸</option>
+              <option :value="2560">2560 px</option>
+              <option :value="1920">1920 px</option>
+              <option :value="1280">1280 px</option>
+              <option :value="800">800 px</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="row actions">
+          <button
+            class="btn primary compress-btn"
+            type="button"
+            :disabled="processing || !pendingCount"
+            @click="compressAll"
+          >
+            {{ processing ? '压缩中…' : pendingCount ? (doneCount ? `压缩剩余 ${pendingCount} 张` : `压缩 ${items.length} 张图片`) : '已全部压缩' }}
+          </button>
+          <button
+            class="btn zip-btn"
+            type="button"
+            :disabled="!allDone || zipping"
+            @click="downloadZip"
+          >
+            {{ zipping ? '打包中…' : '⬇ 下载 ZIP' }}
+          </button>
+          <button class="btn" type="button" :disabled="processing" @click="clearAll">清空</button>
+          <span class="spacer"></span>
+          <span class="muted small">共 {{ items.length }} 张 · {{ formatBytes(totalOriginal) }}</span>
+        </div>
+
+        <div v-if="processing" class="overall">
+          <div class="overall-head">
+            <span class="small">总进度 {{ doneCount }} / {{ items.length }}</span>
+            <span class="small mono">{{ Math.round(overallProgress) }}%</span>
+          </div>
+          <div class="track"><div class="fill" :style="{ width: overallProgress + '%' }"></div></div>
+        </div>
+
+        <div v-if="doneCount" class="stats">
+          <span class="stat-label">已压缩 {{ doneCount }} 张</span>
+          <span class="mono">{{ formatBytes(doneOriginal) }}</span>
+          <span class="stat-arrow">→</span>
+          <span class="mono strong">{{ formatBytes(totalResult) }}</span>
+          <span class="save-badge">节省 {{ totalSaved.toFixed(1) }}%</span>
+        </div>
+
+        <ul class="file-list">
+          <li v-for="item in items" :key="item.id" class="file-item" :class="item.status">
+            <button
+              class="thumb"
+              type="button"
+              :title="item.status === 'done' ? '点击预览压缩结果' : item.name"
+              @click="openPreview(item)"
+            >
+              <img :src="item.status === 'done' ? item.resultUrl : item.url" :alt="item.name" />
+            </button>
+
+            <div class="info">
+              <div class="name-line">
+                <span class="file-name" :title="item.name">{{ item.name }}</span>
+                <span v-if="item.width" class="muted small dims">
+                  {{ item.width }} × {{ item.height }}
+                </span>
+              </div>
+
+              <div v-if="item.status === 'working'" class="progress-line">
+                <div class="track">
+                  <div class="fill" :style="{ width: item.progress + '%' }"></div>
+                </div>
+                <span class="muted small stage">{{ item.stage }}</span>
+                <span class="small mono percent">{{ Math.round(item.progress) }}%</span>
+              </div>
+
+              <div v-else-if="item.status === 'done'" class="result-line">
+                <span class="muted small">{{ formatBytes(item.size) }}</span>
+                <span class="stat-arrow small">→</span>
+                <span class="small mono strong">{{ formatBytes(item.resultSize) }}</span>
+                <span class="save-badge small" :class="{ flat: savedPercent(item) <= 0 }">
+                  {{ savedPercent(item) > 0 ? '-' + savedPercent(item).toFixed(1) + '%' : '±0%' }}
+                </span>
+                <span v-if="item.note" class="muted small note">{{ item.note }}</span>
+              </div>
+
+              <p v-else-if="item.status === 'error'" class="error">{{ item.error }}</p>
+              <span v-else class="muted small">{{ formatBytes(item.size) }} · 待压缩</span>
+            </div>
+
+            <div class="item-actions">
+              <button
+                v-if="item.status === 'done'"
+                class="btn small"
+                type="button"
+                @click="openPreview(item)"
+              >
+                预览
+              </button>
+              <button
+                v-if="item.status === 'done'"
+                class="btn small"
+                type="button"
+                @click="downloadItem(item)"
+              >
+                下载
+              </button>
+              <button
+                class="btn small remove"
+                type="button"
+                :disabled="processing"
+                title="移除该图片"
+                @click="removeItem(item)"
+              >
+                ✕
+              </button>
+            </div>
+          </li>
+        </ul>
+      </template>
+
+      <Teleport to="body">
+        <div v-if="previewItem" class="preview-mask" @click.self="previewItem = null">
+          <div class="preview-panel card">
+            <div class="row preview-head">
+              <span class="file-name" :title="previewItem.name">{{ previewItem.name }}</span>
+              <span class="spacer"></span>
+              <div class="mode-switch">
+                <button
+                  class="btn small"
+                  :class="{ active: previewMode === 'before' }"
+                  type="button"
+                  @click="previewMode = 'before'"
+                >
+                  原图
+                </button>
+                <button
+                  class="btn small"
+                  :class="{ active: previewMode === 'after' }"
+                  type="button"
+                  @click="previewMode = 'after'"
+                >
+                  压缩后
+                </button>
+              </div>
+              <button class="btn small" type="button" @click="previewItem = null">关闭 ✕</button>
+            </div>
+            <div class="preview-body">
+              <img
+                :src="previewMode === 'after' ? previewItem.resultUrl : previewItem.url"
+                :alt="previewItem.name"
+              />
+            </div>
+            <div class="row preview-foot muted small">
+              <template v-if="previewMode === 'after'">
+                <span>{{ previewItem.outWidth }} × {{ previewItem.outHeight }}</span>
+                <span class="mono">{{ formatBytes(previewItem.resultSize) }}</span>
+                <span class="save-badge small">
+                  {{ savedPercent(previewItem) > 0 ? '节省 ' + savedPercent(previewItem).toFixed(1) + '%' : '体积未增加' }}
+                </span>
+              </template>
+              <template v-else>
+                <span>{{ previewItem.width }} × {{ previewItem.height }}</span>
+                <span class="mono">{{ formatBytes(previewItem.size) }}</span>
+              </template>
+              <span class="spacer"></span>
+              <button class="btn small" type="button" @click="downloadItem(previewItem)">
+                下载此图
+              </button>
+            </div>
+          </div>
+        </div>
+      </Teleport>
+    </div>
+  </ToolLayout>
+</template>
+
+<style scoped>
+.drop-zone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 52px 20px;
+  border: 2px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-soft);
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.drop-zone.compact {
+  flex-direction: row;
+  justify-content: center;
+  gap: 10px;
+  padding: 14px 20px;
+}
+
+.drop-zone.compact .drop-icon {
+  font-size: 22px;
+}
+
+.drop-zone.compact p {
+  font-size: 14px;
+}
+
+.drop-zone:hover,
+.drop-zone:focus-visible,
+.drop-zone.over {
+  border-color: var(--primary);
+  background: var(--primary-weak);
+  outline: none;
+}
+
+.drop-zone p {
+  margin: 0;
+}
+
+.drop-icon {
+  font-size: 34px;
+}
+
+.small {
+  font-size: 13px;
+}
+
+.options {
+  align-items: flex-end;
+}
+
+.option {
+  display: flex;
+  flex-direction: column;
+}
+
+.option .field-label {
+  margin-bottom: 4px;
+}
+
+.quality-option {
+  min-width: 220px;
+  flex: 1;
+  max-width: 320px;
+}
+
+.quality-value {
+  margin-left: 6px;
+  color: var(--primary);
+  font-family: var(--font-mono);
+}
+
+.slider {
+  width: 100%;
+  height: 34px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.actions {
+  align-items: center;
+}
+
+.compress-btn {
+  padding: 9px 26px;
+}
+
+.zip-btn:not(:disabled) {
+  border-color: var(--success);
+  color: var(--success);
+  font-weight: 600;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.overall {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.overall-head {
+  display: flex;
+  justify-content: space-between;
+}
+
+.track {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--primary), var(--success));
+  transition: width 0.18s ease;
+}
+
+.stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-soft);
+  font-size: 14px;
+}
+
+.stat-label {
+  font-weight: 600;
+}
+
+.stat-arrow {
+  color: var(--muted);
+}
+
+.strong {
+  font-weight: 700;
+}
+
+.save-badge {
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: var(--primary-weak);
+  color: var(--success);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.save-badge.flat {
+  color: var(--muted);
+}
+
+.file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.file-item {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  transition: border-color 0.15s ease;
+}
+
+.file-item.working {
+  border-color: var(--primary);
+}
+
+.file-item.done {
+  border-color: color-mix(in srgb, var(--success) 45%, var(--border));
+}
+
+.thumb {
+  flex-shrink: 0;
+  width: 56px;
+  height: 56px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  cursor: pointer;
+  /* 棋盘格底纹，方便观察透明区域 */
+  background:
+    repeating-conic-gradient(var(--surface-soft) 0% 25%, var(--surface) 0% 50%) 0 0 / 14px 14px;
+}
+
+.thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.name-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.dims {
+  flex-shrink: 0;
+}
+
+.progress-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.progress-line .track {
+  flex: 1;
+  height: 6px;
+}
+
+.stage {
+  flex-shrink: 0;
+}
+
+.percent {
+  flex-shrink: 0;
+  min-width: 38px;
+  text-align: right;
+}
+
+.result-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.note {
+  font-style: italic;
+}
+
+.item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.remove:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.preview-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(10, 12, 18, 0.62);
+  backdrop-filter: blur(3px);
+}
+
+.preview-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(860px, 100%);
+  max-height: calc(100vh - 40px);
+  padding: 16px;
+}
+
+.preview-head .file-name {
+  max-width: 320px;
+}
+
+.mode-switch {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.mode-switch .active {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-weak);
+}
+
+.preview-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: auto;
+  background:
+    repeating-conic-gradient(var(--surface-soft) 0% 25%, var(--surface) 0% 50%) 0 0 / 18px 18px;
+}
+
+.preview-body img {
+  max-width: 100%;
+  max-height: calc(100vh - 220px);
+  object-fit: contain;
+  display: block;
+}
+
+.preview-foot {
+  align-items: center;
+}
+
+@media (max-width: 720px) {
+  .file-item {
+    flex-wrap: wrap;
+  }
+
+  .info {
+    flex-basis: calc(100% - 70px);
+  }
+
+  .item-actions {
+    margin-left: 70px;
+  }
+
+  .preview-head .file-name {
+    max-width: 140px;
+  }
+}
+</style>
