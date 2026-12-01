@@ -140,21 +140,30 @@ function addFiles(fileList) {
     const names = tooLarge.slice(0, 3).map((file) => file.name).join('、')
     messages.push(`${names}${tooLarge.length > 3 ? ' 等' : ''} 超过 50MB，已跳过`)
   }
-  const room = MAX_FILES - items.value.length
-  if (incoming.length > room) {
-    messages.push(`单次最多处理 ${MAX_FILES} 张，已忽略 ${incoming.length - Math.max(0, room)} 张`)
-    incoming.length = Math.max(0, room)
-  }
-  if (!incoming.length) {
-    errorMsg.value = messages.join('；') || '没有可添加的图片'
-    return
-  }
+  // 先按 name+size 查重、再按剩余配额截断，避免重复文件先被配额砍掉导致少收图片
+  const seen = new Set(items.value.map((item) => `${item.name}:${item.size}`))
   let skipped = 0
+  const unique = []
   for (const file of incoming) {
-    if (items.value.some((item) => item.name === file.name && item.size === file.size)) {
+    const key = `${file.name}:${file.size}`
+    if (seen.has(key)) {
       skipped++
       continue
     }
+    seen.add(key)
+    unique.push(file)
+  }
+  const room = Math.max(0, MAX_FILES - items.value.length)
+  const accepted = unique.slice(0, room)
+  if (unique.length > room) {
+    messages.push(`单次最多处理 ${MAX_FILES} 张，已忽略 ${unique.length - room} 张`)
+  }
+  if (skipped) messages.push(`已忽略 ${skipped} 个重复文件`)
+  if (!accepted.length) {
+    errorMsg.value = messages.join('；') || '没有可添加的图片'
+    return
+  }
+  for (const file of accepted) {
     const item = {
       id: ++uid,
       file,
@@ -179,7 +188,6 @@ function addFiles(fileList) {
     // 取响应式代理再探测尺寸，直接改原始对象不会触发视图更新
     probeSize(items.value[items.value.length - 1])
   }
-  if (skipped) messages.push(`已忽略 ${skipped} 个重复文件`)
   errorMsg.value = messages.join('；')
 }
 
@@ -276,12 +284,43 @@ function renameExt(name, ext) {
   return name.replace(/\.[^.]+$/, '') + '.' + ext
 }
 
-function isAnimatedImage(item) {
-  return (
-    item.file.type === 'image/gif' ||
-    item.file.type === 'image/apng' ||
-    /\.(gif|apng)$/i.test(item.name)
-  )
+// 读文件头判断是否为动图：APNG 靠 PNG 块序列里的 acTL 块（扩展名几乎都是 .png），
+// GIF 按图形控制扩展出现次数判断，避免把单帧 GIF 也当成动图跳过压缩
+async function isAnimatedImage(item) {
+  const type = item.file.type
+  const named = /\.(gif|apng)$/i.test(item.name)
+  let head
+  try {
+    head = new Uint8Array(await item.file.slice(0, 8192).arrayBuffer())
+  } catch {
+    // 头部读取失败时退回 MIME/扩展名判断，宁可保留原文件也不误伤动图
+    return type === 'image/gif' || type === 'image/apng' || named
+  }
+  if (head.length > 12 && String.fromCharCode(head[1], head[2], head[3]) === 'PNG') {
+    return pngHasAnimation(head)
+  }
+  if (head.length > 6 && String.fromCharCode(head[0], head[1], head[2]) === 'GIF') {
+    let frames = 0
+    for (let i = 0; i < head.length - 1; i++) {
+      if (head[i] === 0x21 && head[i + 1] === 0xf9 && ++frames > 1) return true
+    }
+    return false
+  }
+  return type === 'image/apng' || named
+}
+
+// 按 PNG 块结构逐块扫描 acTL，命中即 APNG；遇到 IDAT/IEND 或越界即判定为静态
+function pngHasAnimation(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  let pos = 8
+  while (pos + 8 <= bytes.length) {
+    const length = view.getUint32(pos)
+    const type = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7])
+    if (type === 'acTL') return true
+    if (type === 'IDAT' || type === 'IEND') return false
+    pos += 12 + length
+  }
+  return false
 }
 
 function finishItem(item) {
@@ -307,7 +346,9 @@ async function compressItem(item) {
     if (disposed) return
 
     const notes = []
-    if (isAnimatedImage(item)) {
+    const animated = await isAnimatedImage(item)
+    if (disposed) return
+    if (animated) {
       // 动图经 Canvas 重编码只会保留首帧，直接保留原文件避免静默丢帧
       item.resultBlob = item.file
       item.outName = item.name
@@ -322,10 +363,14 @@ async function compressItem(item) {
     let scale = limit
       ? Math.min(1, limit / Math.max(img.naturalWidth, img.naturalHeight))
       : 1
+    // 记录缩放来源：用户最长边生效 / 仅因画布面积上限被动降采样
+    const limitDownscaled = scale < 1
+    let areaDownscaled = false
     // 超出画布安全面积时强制等比降采样，避免 toBlob/getContext 返回 null
     const rawPixels = img.naturalWidth * img.naturalHeight * scale * scale
     if (rawPixels > MAX_CANVAS_PIXELS) {
       scale *= Math.sqrt(MAX_CANVAS_PIXELS / rawPixels)
+      areaDownscaled = true
       notes.push('分辨率过高，已自动降采样')
     }
     const downscaled = scale < 1
@@ -363,6 +408,8 @@ async function compressItem(item) {
       clearInterval(easeTimer)
       easeTimer = null
     }
+    // 编码是最后一个耗时 await，卸载后不能再产出结果（finishItem 会新建无人回收的对象 URL）
+    if (disposed) return
 
     if (!downscaled && blob.size >= item.size) {
       // 未缩放且压完反而更大：保留原文件，保证 ZIP 不会比原图更胖
@@ -376,8 +423,11 @@ async function compressItem(item) {
       item.outName = renameExt(item.name, extOf(blob.type))
       item.outWidth = width
       item.outHeight = height
-      // 尺寸约束优先于体积：缩放后即使没变小也保留缩放结果，仅作提示
-      if (blob.size >= item.size) notes.push('已按最长边缩放，体积未降低')
+      // 尺寸约束优先于体积：缩放后即使没变小也保留缩放结果，提示按实际降采样原因区分
+      if (blob.size >= item.size) {
+        if (limitDownscaled) notes.push('已按最长边缩放，体积未降低')
+        else if (areaDownscaled) notes.push('体积未降低')
+      }
       if (format.value === 'webp' && !webpSupported) notes.push('浏览器不支持 WebP，已输出 JPEG')
     }
     item.note = notes.join('；')
@@ -467,17 +517,24 @@ async function downloadZip() {
     const blob = await buildZip(entries, {
       onProgress: (done, total) => {
         zipProgress.value = `${done}/${total}`
-      }
+      },
+      // 组件卸载后中断打包，避免离开页面仍占内存并触发一次下载
+      shouldAbort: () => disposed
     })
+    if (disposed) return
     const now = new Date()
     const pad = (n) => String(n).padStart(2, '0')
     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`
     saveBlob(blob, `压缩图片-${stamp}.zip`)
   } catch (error) {
+    if (error.message === 'ABORTED') return
     console.error('打包失败', error)
-    errorMsg.value = 'ZIP 打包失败，请重试'
+    // 打包器给出的具体原因（条目过多、超过 4GB）优先透出
+    errorMsg.value = /ZIP 条目过多|超过 4GB/.test(error.message)
+      ? error.message
+      : 'ZIP 打包失败，请重试'
   } finally {
-    zipping.value = false
+    if (!disposed) zipping.value = false
     zipProgress.value = ''
   }
 }

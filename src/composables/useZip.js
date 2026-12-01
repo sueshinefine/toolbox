@@ -36,21 +36,27 @@ function dosDateTime(date) {
  * 文件名使用 UTF-8 编码并置位通用标志 bit 11，中文文件名可被主流解压软件正确识别。
  * 条目写入时直接复用原始 Blob（不再保留完整字节副本），避免内存峰值翻倍。
  * @param {{ name: string, blob: Blob }[]} entries
- * @param {{ onProgress?: (done: number, total: number) => void }} [options]
+ * @param {{ onProgress?: (done: number, total: number) => void, shouldAbort?: () => boolean }} [options]
  */
-export async function buildZip(entries, { onProgress } = {}) {
+export async function buildZip(entries, { onProgress, shouldAbort } = {}) {
   if (entries.length > 0xffff) throw new Error('ZIP 条目过多，上限 65535 个')
   const encoder = new TextEncoder()
   const now = dosDateTime(new Date())
   const parts = []
   const central = []
   let offset = 0
+  let totalBytes = 0
 
   for (const [index, entry] of entries.entries()) {
+    if (shouldAbort && shouldAbort()) throw new Error('ABORTED')
     const nameBytes = encoder.encode(entry.name)
+    // 所有大小字段只有 32 位（无 ZIP64），必须在读取前校验，否则超大 Blob 会先 OOM
+    const size = entry.blob.size
+    if (size > 0xffffffff) throw new Error('单个文件超过 4GB，暂不支持打包')
+    totalBytes += 30 + nameBytes.length + size
+    if (totalBytes > 0xffffffff) throw new Error('打包总大小超过 4GB，暂不支持')
     // CRC 必须整份读取，但这份字节只在当前条目内有效，不再放进 parts
     const data = new Uint8Array(await entry.blob.arrayBuffer())
-    if (data.length > 0xffffffff) throw new Error('单个文件超过 4GB，暂不支持打包')
     const crc = crc32(data)
 
     // 本地文件头（30 字节定长 + 文件名）
