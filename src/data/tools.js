@@ -115,6 +115,15 @@ export const tools = [
     tags: ['天气', '温度', '历史对比']
   },
   {
+    id: 'game-2048',
+    name: '数2048',
+    file: 'Game2048',
+    icon: '🔢',
+    group: 'personal',
+    description: '方向键或滑动合并相同数字，从小格子一路怼到 2048',
+    tags: ['2048', '游戏', '数字', '合并']
+  },
+  {
     id: 'image-compressor',
     name: '图片压缩',
     file: 'ImageCompressor',
