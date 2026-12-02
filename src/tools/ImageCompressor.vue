@@ -1,7 +1,7 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ToolLayout from '../components/ToolLayout.vue'
-import { buildZip } from '../composables/useZip'
+import { buildZip, crc32 } from '../composables/useZip'
 
 const quality = ref(75)
 const format = ref('auto')
@@ -18,6 +18,10 @@ const noticeMsg = ref('')
 const previewItem = ref(null)
 const previewMode = ref('after')
 const fileInput = ref(null)
+const previewPanel = ref(null)
+const previewCloseBtn = ref(null)
+// 打开预览前的焦点位置，关闭时归还，否则键盘用户会回到页面首部
+let previewFocusFrom = null
 
 let uid = 0
 let dragDepth = 0
@@ -84,7 +88,7 @@ onBeforeUnmount(() => {
 watch([quality, format, maxSide], () => {
   if (busy.value) return
   // 参数变更会让全部结果失效，正在预览的图也在其列，必须一并关闭
-  previewItem.value = null
+  closePreview(false)
   for (const item of items.value) {
     if (item.status !== 'done') continue
     if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
@@ -100,7 +104,34 @@ watch([quality, format, maxSide], () => {
 })
 
 function onKeydown(event) {
-  if (event.key === 'Escape' && previewItem.value) previewItem.value = null
+  if (!previewItem.value) return
+  if (event.key === 'Escape') {
+    closePreview()
+    return
+  }
+  if (event.key !== 'Tab') return
+  // 弹层内循环焦点，与 aria-modal 声明保持一致（否则 Tab 会跳进背景控件）
+  const panel = previewPanel.value
+  if (!panel) return
+  const focusables = [
+    ...panel.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')
+  ].filter((el) => !el.disabled)
+  if (!focusables.length) {
+    event.preventDefault()
+    return
+  }
+  const first = focusables[0]
+  const last = focusables[focusables.length - 1]
+  if (!panel.contains(document.activeElement)) {
+    event.preventDefault()
+    first.focus()
+  } else if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
 }
 
 function onPaste(event) {
@@ -116,6 +147,8 @@ function onPaste(event) {
 
 function onDragEnter(event) {
   if (![...(event.dataTransfer?.types || [])].includes('Files')) return
+  // 处理中不接受新文件，不要给出可放置的高亮反馈
+  if (busy.value) return
   dragDepth++
   dragOver.value = true
 }
@@ -131,18 +164,38 @@ function onDrop(event) {
   if (event.dataTransfer?.files?.length) addFiles(event.dataTransfer.files)
 }
 
-// 同一张图可能被重命名后重复拖入，去重键包含 lastModified 以区分同名同大小但内容不同的文件
-function fileKey(file) {
-  return `${file.name}:${file.size}:${file.lastModified || 0}`
+// 用内容指纹（大小 + 头部 CRC）查重：粘贴或网页拖入的 File 每次 lastModified 都不同，时间戳不可靠
+async function contentKey(file) {
+  try {
+    const head = new Uint8Array(await file.slice(0, 4096).arrayBuffer())
+    return `${file.size}:${crc32(head).toString(16)}`
+  } catch {
+    // 读不到内容时退回元信息组合，宁可少去重也不误删
+    return `${file.size}:${file.name}:${file.lastModified || 0}`
+  }
 }
 
 function pickFiles() {
-  if (busy.value) return
+  if (busy.value) {
+    noticeMsg.value = '正在处理中，请稍候再添加图片'
+    return
+  }
   fileInput.value?.click()
 }
 
+// 串行化添加：指纹计算是异步的，并行调用会让两次添加都基于旧的 seen 集合
+let addQueue = Promise.resolve()
 function addFiles(fileList) {
-  if (busy.value) return
+  const snapshot = [...fileList]
+  addQueue = addQueue.then(() => addFilesInner(snapshot))
+  return addQueue
+}
+
+async function addFilesInner(fileList) {
+  if (busy.value) {
+    noticeMsg.value = '正在处理中，请稍候再添加图片'
+    return
+  }
   const candidates = [...fileList].filter(
     (file) =>
       file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)
@@ -160,17 +213,17 @@ function addFiles(fileList) {
     messages.push(`${names}${tooLarge.length > 3 ? ' 等' : ''} 超过 ${MAX_FILE_MB}MB，已跳过`)
   }
   // 先查重、再按剩余配额截断，避免重复文件先被配额砍掉导致少收图片
-  const seen = new Set(items.value.map(fileKey))
+  const seen = new Set(items.value.map((item) => item.fingerprint))
   let skipped = 0
   const unique = []
   for (const file of incoming) {
-    const key = fileKey(file)
-    if (seen.has(key)) {
+    const fingerprint = await contentKey(file)
+    if (seen.has(fingerprint)) {
       skipped++
       continue
     }
-    seen.add(key)
-    unique.push(file)
+    seen.add(fingerprint)
+    unique.push({ file, fingerprint })
   }
   const room = Math.max(0, MAX_FILES - items.value.length)
   const accepted = unique.slice(0, room)
@@ -184,13 +237,13 @@ function addFiles(fileList) {
     errorMsg.value = ''
     return
   }
-  for (const file of accepted) {
+  for (const { file, fingerprint } of accepted) {
     const item = {
       id: ++uid,
       file,
+      fingerprint,
       name: file.name || `粘贴的图片-${uid}.png`,
       size: file.size,
-      lastModified: file.lastModified || 0,
       url: URL.createObjectURL(file),
       width: 0,
       height: 0,
@@ -235,14 +288,16 @@ function removeItem(item) {
   if (index < 0) return
   releaseItem(item)
   items.value.splice(index, 1)
-  if (previewItem.value === item) previewItem.value = null
+  if (previewItem.value === item) closePreview(false)
+  // 列表变了，上一条跳过提示已过期
+  noticeMsg.value = ''
 }
 
 function clearAll() {
   if (busy.value) return
   for (const item of items.value) releaseItem(item)
   items.value = []
-  previewItem.value = null
+  closePreview(false)
   errorMsg.value = ''
   noticeMsg.value = ''
 }
@@ -476,7 +531,7 @@ async function compressAll() {
   if (busy.value || !pendingCount.value) return
   processing.value = true
   // 重新压缩会让旧结果失效，先把预览关掉避免看到过期图
-  previewItem.value = null
+  closePreview(false)
   errorMsg.value = ''
   noticeMsg.value = ''
   try {
@@ -567,10 +622,25 @@ async function downloadZip() {
   }
 }
 
-function openPreview(item) {
+async function openPreview(item) {
   if (item.status !== 'done') return
+  previewFocusFrom = document.activeElement
   previewItem.value = item
   previewMode.value = 'after'
+  await nextTick()
+  previewCloseBtn.value?.focus()
+}
+
+// 关闭预览并把焦点还给触发元素；程序内关闭（参数变更、清空等）不需要还原
+function closePreview(restoreFocus = true) {
+  if (!previewItem.value) return
+  previewItem.value = null
+  const back = previewFocusFrom
+  previewFocusFrom = null
+  if (!restoreFocus) return
+  nextTick(() => {
+    if (back && back.isConnected) back.focus()
+  })
 }
 </script>
 
@@ -579,10 +649,10 @@ function openPreview(item) {
     <div class="stack">
       <div
         class="drop-zone"
-        :class="{ compact: hasItems, over: dragOver }"
+        :class="{ compact: hasItems, over: dragOver, disabled: busy }"
         tabindex="0"
         role="button"
-        aria-label="选择本地图片，也可以把图片拖拽到此处"
+        :aria-label="hasItems ? '继续添加图片（点击 / 拖拽 / 粘贴）' : '点击选择本地图片，或将图片拖拽到此处'"
         :aria-disabled="busy"
         @click="pickFiles"
         @keydown.enter.prevent="pickFiles"
@@ -779,11 +849,12 @@ function openPreview(item) {
       <Teleport to="body">
         <div
           v-if="previewItem"
+          ref="previewPanel"
           class="preview-mask"
           role="dialog"
           aria-modal="true"
           aria-label="压缩结果预览"
-          @click.self="previewItem = null"
+          @click.self="closePreview()"
         >
           <div class="preview-panel card">
             <div class="row preview-head">
@@ -809,7 +880,7 @@ function openPreview(item) {
                   压缩后
                 </button>
               </div>
-              <button class="btn small" type="button" @click="previewItem = null">关闭 ✕</button>
+              <button ref="previewCloseBtn" class="btn small" type="button" @click="closePreview()">关闭 ✕</button>
             </div>
             <div class="preview-body">
               <img
@@ -881,6 +952,18 @@ function openPreview(item) {
 
 .drop-zone p {
   margin: 0;
+}
+
+/* 处理中禁用态：保留可聚焦（aria-disabled 而非 disabled），但要让用户看得出不可用 */
+.drop-zone.disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.drop-zone.disabled:hover,
+.drop-zone.disabled.over {
+  border-color: var(--border);
+  background: var(--surface-soft);
 }
 
 .notice {
