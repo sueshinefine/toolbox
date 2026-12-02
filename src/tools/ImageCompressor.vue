@@ -71,7 +71,10 @@ const overallProgress = computed(() =>
 )
 // 压缩或打包进行中统一锁住会改变结果的交互，避免中途改参数或删图跑到旧数据上
 const busy = computed(() => processing.value || zipping.value)
-const qualityDisabled = computed(() => busy.value || format.value === 'png')
+// 添加图片时指纹计算跨多个任务边界，这期间同样不能清空/移除/开始压缩，否则列表会回填或中途插入新项
+const adding = ref(0)
+const resultsLocked = computed(() => busy.value || adding.value > 0)
+const qualityDisabled = computed(() => resultsLocked.value || format.value === 'png')
 
 onMounted(() => {
   window.addEventListener('paste', onPaste)
@@ -164,11 +167,15 @@ function onDrop(event) {
   if (event.dataTransfer?.files?.length) addFiles(event.dataTransfer.files)
 }
 
-// 用内容指纹（大小 + 头部 CRC）查重：粘贴或网页拖入的 File 每次 lastModified 都不同，时间戳不可靠
+// 用内容指纹（大小 + 首尾各 4KB 的 CRC）查重：粘贴或网页拖入的 File 每次 lastModified 都不同，时间戳不可靠
 async function contentKey(file) {
   try {
     const head = new Uint8Array(await file.slice(0, 4096).arrayBuffer())
-    return `${file.size}:${crc32(head).toString(16)}`
+    // 头部可能整段是元数据（带大 EXIF 的 JPEG），补尾部 4KB 避免退化成只比大小
+    const tail = file.size > 4096
+      ? new Uint8Array(await file.slice(-4096).arrayBuffer())
+      : head
+    return `${file.size}:${crc32(head).toString(16)}:${crc32(tail).toString(16)}`
   } catch {
     // 读不到内容时退回元信息组合，宁可少去重也不误删
     return `${file.size}:${file.name}:${file.lastModified || 0}`
@@ -187,15 +194,31 @@ function pickFiles() {
 let addQueue = Promise.resolve()
 function addFiles(fileList) {
   const snapshot = [...fileList]
-  addQueue = addQueue.then(() => addFilesInner(snapshot))
+  addQueue = addQueue
+    .then(() => addFilesInner(snapshot))
+    // 链上不吞异常，否则一次失败会让后续所有添加永久失效
+    .catch((error) => {
+      console.error('添加图片失败', error)
+      errorMsg.value = '添加图片失败，请重试'
+    })
   return addQueue
 }
 
 async function addFilesInner(fileList) {
+  if (disposed) return
   if (busy.value) {
     noticeMsg.value = '正在处理中，请稍候再添加图片'
     return
   }
+  adding.value++
+  try {
+    await appendFiles(fileList)
+  } finally {
+    adding.value--
+  }
+}
+
+async function appendFiles(fileList) {
   const candidates = [...fileList].filter(
     (file) =>
       file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)
@@ -213,11 +236,15 @@ async function addFilesInner(fileList) {
     messages.push(`${names}${tooLarge.length > 3 ? ' 等' : ''} 超过 ${MAX_FILE_MB}MB，已跳过`)
   }
   // 先查重、再按剩余配额截断，避免重复文件先被配额砍掉导致少收图片
-  const seen = new Set(items.value.map((item) => item.fingerprint))
+  const seen = new Set(
+    items.value.map((item) => item.fingerprint).filter(Boolean)
+  )
   let skipped = 0
   const unique = []
   for (const file of incoming) {
     const fingerprint = await contentKey(file)
+    // 指纹计算期间组件可能已卸载，此时再建对象 URL 没人会回收
+    if (disposed) return
     if (seen.has(fingerprint)) {
       skipped++
       continue
@@ -237,6 +264,7 @@ async function addFilesInner(fileList) {
     errorMsg.value = ''
     return
   }
+  if (disposed) return
   for (const { file, fingerprint } of accepted) {
     const item = {
       id: ++uid,
@@ -283,7 +311,7 @@ function releaseItem(item) {
 }
 
 function removeItem(item) {
-  if (busy.value) return
+  if (resultsLocked.value) return
   const index = items.value.indexOf(item)
   if (index < 0) return
   releaseItem(item)
@@ -294,7 +322,7 @@ function removeItem(item) {
 }
 
 function clearAll() {
-  if (busy.value) return
+  if (resultsLocked.value) return
   for (const item of items.value) releaseItem(item)
   items.value = []
   closePreview(false)
@@ -528,7 +556,7 @@ async function compressItem(item) {
 }
 
 async function compressAll() {
-  if (busy.value || !pendingCount.value) return
+  if (resultsLocked.value || !pendingCount.value) return
   processing.value = true
   // 重新压缩会让旧结果失效，先把预览关掉避免看到过期图
   closePreview(false)
@@ -587,7 +615,7 @@ function uniqueName(name, used) {
 }
 
 async function downloadZip() {
-  if (!allDone.value || busy.value) return
+  if (!allDone.value || resultsLocked.value) return
   zipping.value = true
   errorMsg.value = ''
   noticeMsg.value = ''
@@ -700,7 +728,7 @@ function closePreview(restoreFocus = true) {
           </label>
           <label class="option">
             <span class="field-label">输出格式</span>
-            <select v-model="format" class="field" :disabled="busy">
+            <select v-model="format" class="field" :disabled="resultsLocked">
               <option value="auto">智能（推荐）</option>
               <option value="jpeg">JPEG</option>
               <option value="webp">WebP</option>
@@ -709,7 +737,7 @@ function closePreview(restoreFocus = true) {
           </label>
           <label class="option">
             <span class="field-label">最长边限制</span>
-            <select v-model.number="maxSide" class="field" :disabled="busy">
+            <select v-model.number="maxSide" class="field" :disabled="resultsLocked">
               <option :value="0">保持原始尺寸</option>
               <option :value="2560">2560 px</option>
               <option :value="1920">1920 px</option>
@@ -723,7 +751,7 @@ function closePreview(restoreFocus = true) {
           <button
             class="btn primary compress-btn"
             type="button"
-            :disabled="busy || !pendingCount"
+            :disabled="resultsLocked || !pendingCount"
             @click="compressAll"
           >
             {{ processing ? '压缩中…' : pendingCount ? (doneCount ? `压缩剩余 ${pendingCount} 张` : `压缩 ${items.length} 张图片`) : '已全部压缩' }}
@@ -731,12 +759,12 @@ function closePreview(restoreFocus = true) {
           <button
             class="btn zip-btn"
             type="button"
-            :disabled="!allDone || busy"
+            :disabled="!allDone || resultsLocked"
             @click="downloadZip"
           >
             {{ zipping ? (zipProgress ? `打包中 ${zipProgress}` : '打包中…') : '⬇ 下载 ZIP' }}
           </button>
-          <button class="btn" type="button" :disabled="busy" @click="clearAll">清空</button>
+          <button class="btn" type="button" :disabled="resultsLocked" @click="clearAll">清空</button>
           <span class="spacer"></span>
           <span class="muted small">共 {{ items.length }} 张 · {{ formatBytes(totalOriginal) }}</span>
         </div>
@@ -835,7 +863,7 @@ function closePreview(restoreFocus = true) {
               <button
                 class="btn small remove"
                 type="button"
-                :disabled="busy"
+                :disabled="resultsLocked"
                 title="移除该图片"
                 @click="removeItem(item)"
               >
@@ -957,13 +985,21 @@ function closePreview(restoreFocus = true) {
 /* 处理中禁用态：保留可聚焦（aria-disabled 而非 disabled），但要让用户看得出不可用 */
 .drop-zone.disabled {
   cursor: not-allowed;
-  opacity: 0.55;
+  opacity: 0.65;
 }
 
 .drop-zone.disabled:hover,
 .drop-zone.disabled.over {
   border-color: var(--border);
   background: var(--surface-soft);
+}
+
+/* 键盘聚焦时保留焦点环，但不用「可用态」的高亮配色 */
+.drop-zone.disabled:focus-visible {
+  border-color: var(--border);
+  background: var(--surface-soft);
+  outline: 2px dashed var(--primary);
+  outline-offset: 2px;
 }
 
 .notice {
